@@ -1,108 +1,108 @@
 package com.example;
 
 import java.io.*;
-import java.net.*;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 
 public class ServerArchivio {
-    public static void main(String[] args) {
-        final int PORTA = 3000;
-        File cartella = new File("documenti");
+    private static final String[][] TIPI = {
+        {"txt", "text/plain; charset=utf-8"},
+        {"md",  "text/markdown; charset=utf-8"},
+        {"csv", "text/csv; charset=utf-8"}
+    };
 
-        if (!cartella.exists()) {
-            cartella.mkdir();
-        }
+    private final Socket clientSocket;
+    private final File cartella;
 
-        try (ServerSocket serverSocket = new ServerSocket(PORTA)) {
-            System.out.println("Server avviato sulla porta " + PORTA + "...");
-            System.out.println("Cartella documenti: " + cartella.getAbsolutePath());
+    public ServerArchivio(Socket clientSocket, File cartella) {
+        this.clientSocket = clientSocket;
+        this.cartella = cartella;
+    }
 
-            while (true) {
-                try (Socket clientSocket = serverSocket.accept();
-                     BufferedReader in = new BufferedReader(
-                             new InputStreamReader(clientSocket.getInputStream(), StandardCharsets.UTF_8));
-                     PrintWriter out = new PrintWriter(
-                             new OutputStreamWriter(clientSocket.getOutputStream(), StandardCharsets.UTF_8), true)) {
+    public void gestisciRichiesta() {
+        try (Socket socket = this.clientSocket;
+             BufferedReader in = new BufferedReader(
+                     new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
+             PrintWriter out = new PrintWriter(
+                     new OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8), true)) {
 
-                    String richiesta = in.readLine();
+            String richiesta = in.readLine();
+            if (richiesta == null) {
+                return;
+            }
 
-                    if (richiesta == null) {
-                        continue;
+            System.out.println("Richiesta ricevuta: [" + richiesta + "]");
+
+            String richiestaPulita = richiesta.trim();
+            if (richiestaPulita.isEmpty()) {
+                inviaErrore(out, "ERR SYNTAX");
+                return;
+            }
+
+            String[] parti = richiestaPulita.split("\\s+");
+            String comando = parti[0];
+
+            switch (comando) {
+                case "LEGGI":
+                    if (parti.length != 2 || !nomeValido(parti[1])) {
+                        inviaErrore(out, "400 Bad Request");
+                        break;
                     }
 
-                    System.out.println("Richiesta ricevuta: [" + richiesta + "]");
+                    String nomeBase = parti[1];
+                    File fileTrovato = null;
+                    String tipoMime = null;
 
-                    String richiestaPulita = richiesta.trim();
-                    if (richiestaPulita.isEmpty()) {
-                        inviaErrore(out, "ERR SYNTAX");
-                        continue;
-                    }
-
-                    String[] parti = richiestaPulita.split("\\s+");
-                    String comando = parti[0];
-
-                    switch (comando) {
-                        case "LEGGI":
-
-                            if (parti.length != 2 || !nomeValido(parti[1])) {
-                                inviaErrore(out, "ERR SYNTAX");
-                                break;
-                            }
-
-                            String nomeFile = parti[1];
-                            File file = new File(cartella, nomeFile);
-
-                            if (!file.isFile()) {
-                                inviaErrore(out, "ERR NOTFOUND");
-                                break;
-                            }
-
-                            boolean statoInviato = false;
-                            try (BufferedReader lettoreFile = new BufferedReader(
-                                    new InputStreamReader(new FileInputStream(file), StandardCharsets.UTF_8))) {
-
-                                out.println("OK FILE");
-                                out.println();
-                                statoInviato = true;
-
-                                String riga;
-                                while ((riga = lettoreFile.readLine()) != null) {
-                                    out.println(riga);
-                                }
-                                System.out.println("File '" + nomeFile + "' inviato con successo.");
-
-                            } catch (IOException e) {
-                                System.err.println("Errore lettura file: " + e.getMessage());
-                                if (!statoInviato) {
-                                    inviaErrore(out, "ERR READ");
-                                }
-                            }
+                    for (String[] rigaTipo : TIPI) {
+                        String ext = rigaTipo[0];
+                        File candidato = new File(cartella, nomeBase + "." + ext);
+                        if (candidato.isFile()) {
+                            fileTrovato = candidato;
+                            tipoMime = rigaTipo[1];
                             break;
-
-                        default:
-                            inviaErrore(out, "ERR UNKNOWNCMD");
-                            break;
+                        }
                     }
 
-                } catch (IOException e) {
-                    System.err.println("Errore comunicazione client: " + e.getMessage());
-                }
+                    if (fileTrovato == null) {
+                        inviaErrore(out, "404 Not Found");
+                        break;
+                    }
+
+                    try {
+                        byte[] dati = Files.readAllBytes(fileTrovato.toPath());
+                        String contenuto = new String(dati, StandardCharsets.UTF_8);
+
+                        out.println("200 OK");
+                        out.println("Content-Type: " + tipoMime);
+                        out.println("Content-Length: " + dati.length);
+                        out.println();
+                        out.print(contenuto);
+                        out.flush();
+
+                        System.out.println("File '" + fileTrovato.getName() + "' inviato (" + dati.length + " byte).");
+                    } catch (IOException e) {
+                        System.err.println("Errore lettura file: " + e.getMessage());
+                        inviaErrore(out, "500 Internal Server Error");
+                    }
+                    break;
+
+                default:
+                    inviaErrore(out, "501 Not Implemented");
+                    break;
             }
         } catch (IOException e) {
-            System.err.println("Errore avvio server: " + e.getMessage());
+            System.err.println("Errore comunicazione client: " + e.getMessage());
         }
     }
 
-    private static void inviaErrore(PrintWriter out, String stato) {
+    private void inviaErrore(PrintWriter out, String stato) {
         out.println(stato);
         out.println();
         System.out.println("Risposta inviata: " + stato);
     }
 
-    private static boolean nomeValido(String nome) {
-        if (nome.contains("/") || nome.contains("\\") || nome.contains("..")) {
-            return false;
-        }
-        return nome.endsWith(".txt") && nome.length() > 4;
+    private boolean nomeValido(String nome) {
+        return !nome.isEmpty() && !nome.contains(".") && !nome.contains("/") && !nome.contains("\\") && !nome.contains(" ");
     }
 }
